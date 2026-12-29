@@ -719,10 +719,14 @@ export class CnctChatClient {
       if (this.left === chapter) this.left = null;
       throw error;
     }
-    // `chat.closed` gets here before the answer does, and the next conversation may have begun on it.
+    // `chat.closed` can get here before the answer does, and the next conversation may have begun on it.
     if (chapter !== this.chapter) return;
-    if (this.state.status !== 'ended') this.markClosed();
+    const unsaid = this.state.status !== 'ended';
+    if (unsaid) this.markClosed();
     this.disconnect();
+    // Or after it, when nobody is listening to that socket any more, so it is said here. Last, because
+    // an app may begin the next conversation on hearing it.
+    if (unsaid) this.emit('closed', undefined);
   }
 
   /**
