@@ -31,7 +31,7 @@ export type CnctChatStatus =
    * sends still work over HTTP, and the client is already backing off towards a reconnect.
    */
   | 'offline'
-  /** The conversation is closed. It cannot be reopened; `start()` a new one. */
+  /** The conversation is closed. It cannot be reopened; `start()` or `send()` begins a new one. */
   | 'ended';
 
 // ── The inbox ──────────────────────────────────────────────────────────────────────────────────
@@ -153,6 +153,20 @@ export interface CnctChatRating {
   ratedAt: string;
 }
 
+/**
+ * How a chat stands with the team, on an inbox where the app's own assistant answers and a person is
+ * asked for with `handOver()`. The words a customer reads while they wait are the app's to choose:
+ * CNCT tells them nothing.
+ */
+export interface CnctChatHandover {
+  /** A person was asked for, and nobody has taken the chat yet. */
+  waiting: boolean;
+  /** Somebody who can answer this inbox is online now, busy or not. */
+  agentsOnline: boolean;
+  /** Place in line; 1 is next. Null when not waiting, or where the inbox keeps no number. */
+  position: number | null;
+}
+
 export interface CnctChatConversation {
   /**
    * The conversation's id, which the per-conversation calls (`read`, `rate`, `getConversation`)
@@ -163,7 +177,11 @@ export interface CnctChatConversation {
   startedAt: string;
   /** ISO 8601, once it is closed. */
   closedAt?: string | null;
-  /** True when somebody — an operator or the assistant — is on this thread. */
+  /**
+   * True when the team has this thread. Where the app's own assistant answers, that is from
+   * `handOver()` until the conversation closes, the wait included — so this one field says whether
+   * the customer's next message is for the team or for the app's assistant.
+   */
   withPerson: boolean;
   /** The person on it, as the visitor may see them. Null while nobody has taken it. */
   assignee?: CnctChatPerson | null;
@@ -173,6 +191,11 @@ export interface CnctChatConversation {
   ratable?: boolean;
   /** ISO 8601. The team has read the visitor's messages up to here — the "Seen" under them. */
   seenAt?: string | null;
+  /**
+   * Whether anybody is online and where the visitor is in line. **Absent where this chat cannot be
+   * handed over**: another inbox, or a server older than the call.
+   */
+  handover?: CnctChatHandover | null;
 }
 
 /** A row of `listConversations()`: the conversation, with what was said last. */
@@ -287,9 +310,20 @@ export interface CnctChatReplyTo {
   attachmentKind?: 'IMAGE' | 'VIDEO' | 'AUDIO' | 'STICKER' | 'DOCUMENT' | (string & {}) | null;
 }
 
+/**
+ * Who is speaking on the visitor's side of the wire: the customer, or the app's own assistant, whose
+ * lines the app copies in so that a person can read the whole exchange.
+ */
+export type CnctChatAuthor = 'visitor' | 'assistant';
+
 export interface CnctChatMessage {
   id: string;
   speaker: CnctSpeaker;
+  /**
+   * `assistant` on a line the app sent for its own assistant. `speaker` stays `CALLER`, because it
+   * came from the customer's device; this is what says the customer did not write it.
+   */
+  from?: CnctChatAuthor;
   /**
    * Who wrote it: an operator as `{ kind: 'person', name, avatar }`, the assistant as
    * `{ kind: 'ai', name, … }`. Null for the visitor's own messages and for system lines.
@@ -377,9 +411,16 @@ export interface CnctChatEvents {
   read: string;
   /** The other side is typing. */
   typing: boolean;
-  /** The conversation changed — assigned to somebody, snoozed, reopened. */
+  /**
+   * The conversation changed — assigned to somebody, snoozed, reopened, the line moved — or a new one
+   * began because something was sent after the last one closed.
+   */
   conversation: CnctChatConversation | undefined;
-  /** The conversation was closed, by the visitor or by the business. */
+  /**
+   * The conversation was closed, by the visitor or by the business. Said late rather than never: a
+   * close that happened while there was no socket is announced when the session is read back, or when
+   * the next message is refused.
+   */
   closed: undefined;
   /** The socket is up and the transcript has been refetched. */
   connected: undefined;

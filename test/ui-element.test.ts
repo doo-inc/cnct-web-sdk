@@ -396,6 +396,21 @@ describe('sending', () => {
     expect(box.inputMode).toBe('email');
   });
 
+  it('draws a line the app sent for its own assistant on the team’s side', async () => {
+    const chat = mount({
+      client: fakeChat({
+        messages: [
+          said('CALLER', 'Why did my bill go up?'),
+          said('CALLER', 'You added roaming on the 3rd.', { from: 'assistant' }),
+        ],
+      }).client,
+    });
+    await opened(chat);
+    expect(texts(chat, '.group.you .msg .line')).toEqual(['Why did my bill go up?']);
+    expect(texts(chat, '.group.them .msg .line')).toEqual(['You added roaming on the 3rd.']);
+    expect(texts(chat, '.group.them .byline .chip')).toEqual(['AI']);
+  });
+
   it('offers the assistant’s suggestions as chips that send', async () => {
     const answer = said('AI', 'Anything else?', { suggestions: ['Opening hours', 'Prices'] });
     const server = fakeChat({ messages: [answer] });
@@ -642,6 +657,20 @@ describe('the end of a conversation', () => {
       'started',
       'sent',
     ]);
+  });
+
+  it('says each conversation ended, the one after a replaced one included', async () => {
+    const server = fakeChat({ messages: [said('CALLER', 'Hi')] });
+    const events: CnctChatEvent[] = [];
+    const chat = mount({ client: server.client, onEvent: (event) => events.push(event) });
+    await opened(chat);
+    const ended = () => events.filter((event) => event.type === 'ended').length;
+    // Begun from another of their tabs, which also ended the one this page had.
+    server.conversation.id = 'conv_2';
+    await server.client.resume();
+    expect(ended()).toBe(1);
+    server.push({ type: 'chat.closed', payload: {} });
+    await until(() => ended() === 2, 'the second end');
   });
 
   it('asks an anonymous visitor who has spoken for a name, and thanks them', async () => {

@@ -84,7 +84,8 @@ GET  /api/chat/public/:publicKey               → the inbox, with widget, team,
 POST /api/chat/public/:publicKey/session       → { displayName?, phone?, timezone? } → { token, messages, … }
 GET  /api/chat/public/session?timezone=…       → resume
 POST /api/chat/public/:publicKey/identify      → { userId, userHash, name?, email?, phone? } → { token, visitor }
-POST /api/chat/public/messages                 → { body, clientKey?, attachmentIds?, replyId? }
+POST /api/chat/public/messages                 → { body, clientKey?, attachmentIds?, replyId?, from? }
+POST /api/chat/public/handover                 → { reason?, phone? } → { conversation }
 POST /api/chat/public/attachments              → multipart, one part named `file` → 201 { attachment }
 GET  /api/chat/public/attachments/:id          → the bytes of a file, either way
 GET  /api/chat/public/conversations            → { visitor, conversations } — up to 50, newest first
@@ -116,8 +117,26 @@ A message as the visitor sees it carries, beside `id`, `speaker`, `body`, `creat
 | `replyTo`     | `{ messageId, mine, excerpt, attachmentKind? }` — the message this one quotes                                                          |
 | `attachments` | `[{ id, kind, mimeType, filename, bytes }]` — only files that are stored                                                               |
 
+`from` is `assistant` on a line your own assistant wrote, sent and answered alike; `speaker` stays
+`CALLER`, because it came from the customer's device. It counts on an inbox where the app's own assistant
+answers, and is ignored on any other.
+
+A `409` means the conversation has ended. The SDK starts a new one with `/session` and sends the message
+again; holding the contract yourself, do the same.
+
 `body` is words, files, or both — never neither. A flow choice the visitor taps is sent as its `title`,
 with its `id` as `replyId`, so the flow follows the button rather than reading the title as typing.
+
+### Handing over to a person
+
+Where the app's own assistant answers, a conversation carries
+`handover: { waiting, agentsOnline, position }`: in the answers to `/session` and `/handover`, in
+`GET /conversations/:id`, and in `chat.conversation.updated`. It is absent on any other inbox, and the
+list of conversations never has it. `position` is null when nobody is waiting, and where the inbox keeps
+no number.
+
+`POST /api/chat/public/handover` puts the chat at the front of the line. Asking again is safe. Refusals:
+`409` with `handover_unavailable` where the inbox does not take one, or `conversation_closed`.
 
 ### Files
 
@@ -144,26 +163,28 @@ The socket is `wss://app.doo.ooo/ws/chat`. Send `{"type":"auth","token":"…"}` 
 it closes. It answers `{"type":"authenticated","accepts":["ping","typing","send"]}` — read `accepts`
 rather than assuming.
 
-Inbound frames: `ping`, `typing`, and `send` as `{ type, id, body, clientKey, attachmentIds?, replyId? }`
-— the same body the POST takes. Outbound: `pong`, `ack` / `error` (both echoing your `id`), and the
+Inbound frames: `ping`, `typing`, and `send` as
+`{ type, id, body, clientKey, attachmentIds?, replyId?, from? }` — the same body the POST takes. An inbox
+that takes a hand-over also accepts `handover` as `{ type, id, reason?, phone? }`; the SDK uses the POST. Outbound: `pong`, `ack` / `error` (both echoing your `id`), and the
 events:
 
-|                             |                                                                                        |
-| --------------------------- | -------------------------------------------------------------------------------------- |
-| `chat.message`              | `{ message }` — a new one                                                              |
-| `chat.message.updated`      | `{ message }` — edited, deleted, or a file finished storing. Replace it by `id`        |
-| `chat.typing`               | The other side is typing. A start, never a stop: clear it yourself after a few seconds |
-| `chat.read`                 | `{ at }` — the team has read the visitor's messages up to then: a "Seen"               |
-| `chat.conversation.updated` | What changed — `status`, `withPerson`, `assignee` — merged over what you had           |
-| `chat.closed`               | The conversation ended                                                                 |
+|                             |                                                                                          |
+| --------------------------- | ---------------------------------------------------------------------------------------- |
+| `chat.message`              | `{ message }` — a new one                                                                |
+| `chat.message.updated`      | `{ message }` — edited, deleted, or a file finished storing. Replace it by `id`          |
+| `chat.typing`               | The other side is typing. A start, never a stop: clear it yourself after a few seconds   |
+| `chat.read`                 | `{ at }` — the team has read the visitor's messages up to then: a "Seen"                 |
+| `chat.conversation.updated` | What changed — `status`, `withPerson`, `assignee`, `handover` — merged over what you had |
+| `chat.closed`               | The conversation ended                                                                   |
 
 Anything else is a newer server talking. Ignore it.
 
-A close code of `1008` means the token did not resolve. Do not reconnect on it — the SDK clears the
-stored token and emits `unauthenticated` instead, because retrying a credential that will never work is
-a loop rather than a recovery.
+A close code of `1008` means the handshake was refused: the token did not resolve, **or the conversation
+has closed**. Read `GET /session` to find out which. The SDK does: on a `401` it clears the stored token
+and emits `unauthenticated`, on a closed conversation it emits `closed` and keeps the visitor, and
+anything else it tries again after a pause.
 
 Error codes are stable and worth branching on: `invalid`, `rate_limited`, `too_large`,
-`conversation_closed`, `conversation_changed`, `conflict`, `unauthenticated`, `server_error` from the
+`conversation_closed`, `conversation_changed`, `handover_unavailable`, `conflict`, `unauthenticated`, `server_error` from the
 server; and about files — before anything is uploaded, or from the attachments endpoint —
 `too_many`, `too_large`, `unsupported_type` and `attachments_disabled`, the same on every CNCT SDK.

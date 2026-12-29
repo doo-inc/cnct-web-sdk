@@ -61,7 +61,7 @@ no key and no network, and has switches for language, appearance and a custom th
 ## Install
 
 ```bash
-npm install github:doo-inc/cnct-web-sdk#v1.0.0
+npm install github:doo-inc/cnct-web-sdk#v1.1.0
 ```
 
 Pin a tag rather than `main` — [the latest is here](https://github.com/doo-inc/cnct-web-sdk/releases/latest).
@@ -72,7 +72,7 @@ Where there is no `git` — an Alpine container, most CI images — npm cannot r
 dependency at all. Every release attaches a packed tarball for exactly that case:
 
 ```bash
-npm install https://github.com/doo-inc/cnct-web-sdk/releases/download/v1.0.0/cnct-web-sdk-1.0.0.tgz
+npm install https://github.com/doo-inc/cnct-web-sdk/releases/download/v1.1.0/cnct-web-sdk-1.1.0.tgz
 ```
 
 For a page with no build step, the CNCT host serves a bundled copy of the headless chat client:
@@ -384,8 +384,9 @@ it and a framework reading fields sees a consistent snapshot.
 by first name and face and nothing more. The public surface is an explicit allowlist, not a stripped
 copy of the internal one, and it stays that way whatever gets added to the database later.
 
-`chat.canSend` is the one derived thing worth having: false before a session and once a conversation is
-closed.
+`chat.canSend` is false before a session and once a conversation is closed. After a close `send()` still
+works: it starts a new conversation and sends there. `chat.canHandOver` says whether
+[a person can be asked for](#an-app-with-an-assistant-of-its-own) from the app.
 
 ### The methods
 
@@ -398,6 +399,7 @@ closed.
 | `retry(clientKey)`               | Re-send a failed message. Safe — see idempotency below.                                                |
 | `typing()`                       | Tell the other side. Throttled here and again on the server.                                           |
 | `end()`                          | The visitor closes it.                                                                                 |
+| `handOver({ reason, phone })`    | Ask for a person, where [your own assistant](#an-app-with-an-assistant-of-its-own) answers.            |
 | `fetchAttachment(attachment)`    | The bytes of a file, either way, as a `Blob`. Cached by id.                                            |
 | `upload(file, { onProgress })`   | Upload one file for `send(body, { attachments })` to carry. Checked, and HEIC made JPEG, first.        |
 | `choose(choice)`                 | Send a flow choice the visitor tapped: its title, with its id as `replyId`.                            |
@@ -469,6 +471,46 @@ bubble can offer a retry button rather than making somebody wonder whether their
 the socket where `send` is offered and fall back to `POST /api/chat/public/messages` where it is not —
 which covers both an older server and the ordinary case of the socket being between connections.
 Nothing in your code changes either way.
+
+**Nothing written after a close is lost.** The server refuses to write into a conversation that has
+ended. `send()` then starts a new one for the same visitor and sends the message there, under the same
+`clientKey`. If the refusal is how the client learns of the close, `closed` fires first. A message with
+files is the exception: they belong to the conversation they were uploaded to, so it fails with
+`conversation_closed` and you upload them again.
+
+### An app with an assistant of its own
+
+If your own assistant answers inside your app, CNCT can hold the whole exchange and hand the customer to
+a person when they ask. Turn on **The app's own assistant answers here** in the inbox's settings in the
+CNCT console, then copy both sides in and ask for a person when the time comes:
+
+```js
+await chat.send('Why did my bill go up?'); // the customer
+await chat.send('You added roaming on the 3rd.', { from: 'assistant' }); // your assistant
+
+await chat.handOver({ reason: 'Disputes a roaming charge', phone: '33112233' }); // both optional
+```
+
+While they wait, `chat.state.conversation.handover` is `{ waiting, agentsOnline, position }`. It updates
+as the line moves, and `position` is null where the inbox keeps no number. **CNCT says nothing to the
+customer**, so the words are yours: "You are second in line", or "Nobody is in until 9". The phone number
+is shown to the agent as given and unchecked.
+
+One field decides who answers the customer's next message:
+
+```js
+await chat.send(text);
+if (!chat.state.conversation.withPerson) askYourAssistant(text);
+```
+
+`withPerson` is true from the hand-over until the conversation closes, the wait included. When the agent
+closes it, `closed` fires and the customer is back with your assistant; what they write next starts a new
+conversation.
+
+- Do not call `end()` while a customer is waiting for a person or talking to one. It closes the chat for
+  the agent as well.
+- `chat.canHandOver` is false on an inbox without the setting, where `handOver()` fails with
+  `handover_unavailable` and `from` is ignored.
 
 ### Keeping the visitor
 
@@ -616,7 +658,7 @@ try {
 ```
 
 `invalid`, `rate_limited`, `too_large`, `conversation_closed`, `conversation_changed`,
-`unauthenticated`, `conflict` and `server_error` come from the platform. `offline`, `timeout`,
+`handover_unavailable`, `unauthenticated`, `conflict` and `server_error` come from the platform. `offline`, `timeout`,
 `no_session`, `empty`, `not_found`, `bad_response`, `missing_credential`, `request_failed` and
 `tool_refused` are this client's. About files there are `too_many` (the eleventh), `too_large`
 (over 50 MB), `unsupported_type` and `attachments_disabled` (the inbox takes no files) — said before
@@ -686,8 +728,8 @@ headers and the status codes, and a stubbed `fetch` is exactly the seam a stub c
 cannot deploy to it — whatever is at that URL is what their page loads on its next reload. A change to
 the shape of `createChatClient` becomes `/sdk/v2/` and leaves v1 where it is; only fixes land on v1.
 
-The package is tagged, and a tag is what you should install. `main` moves. 1.0.0 is the first release
-with the UI, and it shipped together with the iOS and Android SDKs from one spec,
+The package is tagged, and a tag is what you should install. `main` moves. 1.0.0 was the first release
+with the UI. The iOS and Android SDKs ship with this one, at the same version and from one spec,
 [`docs/chat-ui/SPEC.md`](docs/chat-ui/SPEC.md).
 
 ## Licence

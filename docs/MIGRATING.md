@@ -58,6 +58,20 @@ matters to you.
 
 ---
 
+# From 1.0.0 to 1.1.0
+
+Nothing to change. Two things behave differently:
+
+- **`send()` after a close starts a new conversation** and sends the message there. It used to fail with
+  `conversation_closed`, which is now left for a message carrying files. If your interface told the
+  visitor "this chat has ended" from that error, use `state.status === 'ended'` or the `closed` event.
+- **`closed` also fires for a close that was missed**, when the session is read back after a reconnect.
+
+If your own assistant answers inside your app and marks its lines with a prefix the inbox knows, both
+ways work: the prefix keeps working, and `send(text, { from: 'assistant' })` replaces it.
+
+---
+
 # From 0.2.x to 1.0.0
 
 Nothing to change. 1.0 adds to 0.2; nothing was removed or renamed. Four things behave differently,

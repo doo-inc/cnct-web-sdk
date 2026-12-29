@@ -568,11 +568,13 @@ describe('sending files and choices', () => {
     chat.disconnect();
   });
 
-  it('calls a 409 on send conversation_closed', async () => {
+  it('calls a 409 on send conversation_closed, for a message that cannot move', async () => {
     const chat = clientFor(cnct, { socket: false });
     await chat.start({ displayName: 'Layla' });
     cnct.stub('POST /api/chat/public/messages', { status: 409, body: { error: 'It ended.' } });
-    await expect(chat.send('Hello?')).rejects.toMatchObject({ code: 'conversation_closed' });
+    await expect(chat.send('Hello?', { attachmentIds: ['att_9'] })).rejects.toMatchObject({
+      code: 'conversation_closed',
+    });
     chat.disconnect();
   });
 });

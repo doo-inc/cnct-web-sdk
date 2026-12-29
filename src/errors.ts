@@ -79,8 +79,16 @@ export const CnctErrorCode = {
   rateLimited: 'rate_limited',
   /** The message body was over the four-thousand-character limit. */
   tooLarge: 'too_large',
-  /** The conversation has ended. Start a new one; it cannot be reopened from this side. */
+  /**
+   * The conversation has ended, and cannot be reopened from this side. `send()` and `handOver()`
+   * start a new one by themselves, so this is left for a message carrying files.
+   */
   conversationClosed: 'conversation_closed',
+  /**
+   * This chat cannot be handed to a person from the app. The inbox is not set up for it, or the
+   * server is older than the call.
+   */
+  handoverUnavailable: 'handover_unavailable',
   /**
    * The request collided with something that already exists or has already moved on — a slot
    * somebody else took, say. Never a reason to retry unchanged — the answer will be the same.
