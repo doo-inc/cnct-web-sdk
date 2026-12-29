@@ -551,6 +551,46 @@ describe('writing after the conversation has closed', () => {
     expect(chat.state.conversation?.id).toBe('conv_2');
   });
 
+  it("announces the visitor's own end() where the answer gets here before the frame", async () => {
+    const chat = await started();
+    const { said } = watch(chat);
+    // Answered with no frame sent yet, which is the order a real network usually gives.
+    cnct.endConversation({ silently: true });
+    cnct.stub('POST /api/chat/public/close', { status: 200, body: { ok: true } });
+    await chat.end();
+    expect(said).toEqual(['closed']);
+    cnct.endConversation();
+    await settle();
+    expect(said).toEqual(['closed']);
+    expect(chat.state.status).toBe('ended');
+  });
+
+  it('and once where the frame gets here first', async () => {
+    const late = holding((url) => url.endsWith('/public/close'));
+    const chat = await started({ fetch: late.fetch });
+    const { said } = watch(chat);
+    late.hold();
+    const ending = chat.end();
+    await until(() => chat.state.status === 'ended');
+    late.letGo();
+    await ending;
+    await settle();
+    expect(said.filter((one) => one === 'closed')).toEqual(['closed']);
+  });
+
+  it('and what an app writes on hearing it goes to the next conversation', async () => {
+    const chat = await started();
+    cnct.endConversation({ silently: true });
+    cnct.stub('POST /api/chat/public/close', { status: 200, body: { ok: true } });
+    const next = new Promise((resolve, reject) => {
+      chat.on('closed', () => chat.send('Something else').then(resolve, reject));
+    });
+    await chat.end();
+    expect(await next).toMatchObject({ body: 'Something else' });
+    await until(() => chat.state.status === 'live');
+    expect(chat.state.conversation).toMatchObject({ id: 'conv_2', status: 'OPEN' });
+  });
+
   it('is not closed by the answer to an end() that the next conversation overtook', async () => {
     const late = holding((url) => url.endsWith('/public/close'));
     const chat = await started({ fetch: late.fetch });
