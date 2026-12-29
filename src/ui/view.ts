@@ -476,7 +476,7 @@ export class CnctChatView {
       const message = await this.client.send(body, { attachments });
       this.reportSent(message, attachments);
     } catch (error) {
-      this.afterSendFailure(error);
+      this.afterSendFailure(error, attachments);
     }
   }
 
@@ -503,7 +503,8 @@ export class CnctChatView {
     try {
       this.reportSent(await this.client.retry(clientKey), []);
     } catch (error) {
-      this.afterSendFailure(error);
+      const message = this.state.messages.find((one) => one.clientKey === clientKey);
+      this.afterSendFailure(error, message?.attachments);
     }
   }
 
@@ -512,11 +513,15 @@ export class CnctChatView {
     for (const attachment of attachments) this.emit({ type: 'attachmentSent', attachment });
   }
 
-  private afterSendFailure(error: unknown): void {
+  private afterSendFailure(error: unknown, files: CnctChatAttachment[] = []): void {
     const code = (error as CnctError)?.code;
-    // The bubble already says it was not sent; only a rate limit needs a sentence of its own.
+    // The bubble already says it was not sent. A rate limit needs a sentence of its own, and so do files
+    // from a conversation that has ended, because trying again cannot send those.
     if (code === CnctErrorCode.rateLimited) this.notice = this.t('slowDown');
-    if (code === CnctErrorCode.conversationClosed) void this.client.resume().catch(() => {});
+    if (code === CnctErrorCode.conversationClosed) {
+      if (files[0]) this.notice = this.t('uploadFailed', { name: files[0].filename ?? '' });
+      void this.client.resume().catch(() => {});
+    }
     this.paint();
   }
 
@@ -953,7 +958,7 @@ export class CnctChatView {
     const seenAt = conversation?.seenAt ? Date.parse(conversation.seenAt) : NaN;
     const seenKey =
       last &&
-      last.speaker === 'CALLER' &&
+      fromVisitor(last) &&
       !last.pending &&
       !last.failed &&
       seenAt >= Date.parse(last.createdAt)
@@ -1009,8 +1014,7 @@ export class CnctChatView {
         });
         continue;
       }
-      const signer =
-        message.speaker === 'CALLER' ? 'you' : signerOf(message.sender, message.speaker);
+      const signer = fromVisitor(message) ? 'you' : signerOf(message);
       if (signer !== groupSigner) flush();
       groupSigner = signer;
       group.push(message);
@@ -1090,7 +1094,7 @@ export class CnctChatView {
     const t = this.t;
     const first = members[0]!;
     const final = members[members.length - 1]!;
-    const side = first.speaker === 'CALLER' ? 'you' : 'them';
+    const side = fromVisitor(first) ? 'you' : 'them';
     const node = el('div', `group ${side}`);
     const who =
       side === 'you' ? t('you') : firstName(first.sender?.name) || this.state.inbox?.business || '';
@@ -1110,7 +1114,7 @@ export class CnctChatView {
     const byline = el('div', 'byline');
     if (side === 'them') {
       byline.append(this.face(first.sender ?? null), userText('span', 'name', who));
-      if (first.speaker === 'AI') byline.append(el('span', 'chip', 'AI'));
+      if (fromAssistant(first)) byline.append(el('span', 'chip', 'AI'));
       byline.append(el('span', '', '·'));
     }
     byline.append(
@@ -1383,7 +1387,7 @@ export class CnctChatView {
   private paintCards(force = false): void {
     const conversation = this.fresh ? null : this.state.conversation;
     const widget = this.state.inbox?.widget;
-    const spoke = this.state.messages.some((m) => m.speaker === 'CALLER' && !m.pending);
+    const spoke = this.state.messages.some((m) => fromVisitor(m) && !m.pending);
     const askName =
       !this.justNamed &&
       Boolean(conversation) &&
@@ -1819,8 +1823,19 @@ export class CnctChatView {
 }
 
 /** Who a message is from, as one comparable string: what decides where a group starts. */
-function signerOf(sender: CnctChatSender | null | undefined, speaker: string): string {
-  if (!sender) return speaker === 'AI' ? 'ai:' : 'business';
+/**
+ * The customer's own words. A line the app copied in for its own assistant came from the same device
+ * and has the same speaker, and `from` is what tells the two apart.
+ */
+const fromVisitor = (message: CnctChatMessage) =>
+  message.speaker === 'CALLER' && message.from !== 'assistant';
+
+const fromAssistant = (message: CnctChatMessage) =>
+  message.speaker === 'AI' || (message.speaker === 'CALLER' && message.from === 'assistant');
+
+function signerOf(message: CnctChatMessage): string {
+  const { sender } = message;
+  if (!sender) return fromAssistant(message) ? 'ai:' : 'business';
   return `${sender.kind}:${sender.name ?? ''}`;
 }
 

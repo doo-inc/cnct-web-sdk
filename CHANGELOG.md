@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.1.0
+
+For apps whose own assistant answers the customer, and that need a person from the team when one is
+asked for. Released together with the iOS and Android SDKs, from Part 5 of `docs/chat-ui/SPEC.md`.
+
+### Added
+
+- **`handOver({ reason, phone })`** asks for a person, both fields optional. It works where the inbox has
+  **The app's own assistant answers here** switched on, and fails with `handover_unavailable` elsewhere.
+  `canHandOver` says which.
+- **`conversation.handover`**, `{ waiting, agentsOnline, position }`: whether anybody is online and where
+  the customer is in line, kept up to date while they wait. CNCT says nothing to them, so the words are
+  the app's.
+- **`send(body, { from: 'assistant' })`** marks a line of the app's own assistant. Messages carry `from`,
+  and the ready-made UI draws those lines on the team's side.
+
+### Changed
+
+- **A message sent after the conversation has closed is no longer refused.** The client starts a new
+  conversation for the same visitor and sends it there, under the same `clientKey`, and `upload()` and
+  `handOver()` start one too. A message carrying files still fails with `conversation_closed`, because
+  files belong to the conversation they were uploaded to.
+- **`closed` also fires for a close this client missed**: when the session is read back, when the next
+  message is refused, or when the visitor has begun the next conversation on another device.
+- **A chat that closed while the connection was down no longer costs the visitor their session.** The
+  server refuses a socket for a closed conversation with the same code as for a dead token; the client
+  now reads the session back to tell the two apart.
+
+Needs nothing new from the server to keep working as 1.0.0 did.
+
 ## 1.0.0
 
 The first release with a chat interface of its own, released together with the iOS and Android SDKs

@@ -12,6 +12,7 @@ import {
 } from './attachments.js';
 import type {
   CnctChatAttachment,
+  CnctChatAuthor,
   CnctChatConversation,
   CnctChatConversationSummary,
   CnctChatEventName,
@@ -50,6 +51,9 @@ import { isObject, normaliseInbox } from './widget.js';
  * **It degrades rather than breaks.** The server announces what it accepts on the handshake. Sends go
  * over the socket where that is offered and fall back to HTTP POST where it is not, so a newer client
  * and an older server still work and neither has to guess about the other.
+ *
+ * **Nothing typed after a close is lost.** The server refuses to write into a conversation that has
+ * ended. A message sent then starts a new one for the same visitor and goes there.
  */
 export class CnctChatClient {
   readonly config: CnctConfig;
@@ -94,10 +98,31 @@ export class CnctChatClient {
   private lastTypingSentAt = 0;
   private socketSendSupported = false;
   private closedByUs = false;
+  /** The conversation the visitor ended themselves, by its `chapter`. */
+  private left: number | null = null;
   private starting: Promise<CnctChatSession> | null = null;
   private readonly transcoder: CnctImageTranscoder | null;
   /** What a failed send carried beside its words, so `retry` sends the same files and choice. */
   private readonly outbox = new Map<string, { attachmentIds: string[]; replyId?: string }>();
+  /** Counts conversations, so a send can tell whether another has already begun the next one. */
+  private chapter = 0;
+  /** The newest conversation announced as having begun because something was sent to it. */
+  private announced = 0;
+  /**
+   * The conversation last known to be open, until its end has been announced. A session read back is
+   * compared with it, so a close nobody here heard is still said, whatever happened to state since.
+   */
+  private open: string | null = null;
+  /**
+   * Counts the server's own announcements about the conversation, so an answer that took longer to
+   * arrive can tell it has been overtaken.
+   */
+  private heard = 0;
+
+  /** The newest value announced for each field of the conversation, and the count of `heard` it came with. */
+  private readonly news = new Map<string, { heard: number; value: unknown }>();
+  /** Which conversation each file was uploaded to. It can go with a message there and nowhere else. */
+  private readonly uploadedTo = new Map<string, string>();
   /** Per conversation, the newest team reply already reported read — so each is reported once. */
   private readonly reported = new Map<string, string>();
   /** Each file's bytes, fetched once. A thread redrawn on every message must not refetch photos. */
@@ -148,6 +173,11 @@ export class CnctChatClient {
       this.state.status !== 'ended' &&
       this.state.conversation?.status !== 'CLOSED'
     );
+  }
+
+  /** True when `handOver()` works here: the inbox is one where the app's own assistant answers. */
+  get canHandOver(): boolean {
+    return Boolean(this.state.conversation?.handover);
   }
 
   /** Subscribe. Returns the unsubscribe. */
@@ -204,15 +234,14 @@ export class CnctChatClient {
      * After a closed conversation this is a new one, for the same visitor — so the old transcript
      * goes rather than being shown above a conversation it is not part of.
      */
-    const fresh = this.state.status === 'ended' || this.state.conversation?.status === 'CLOSED';
-    this.adoptSession(fresh ? { ...data, messages: data.messages ?? [] } : data, {
-      keepLocal: !fresh,
-    });
-    if (fresh) {
-      // The old socket was subscribed to the old conversation. Start the new one on a new socket.
-      this.disconnect();
-      this.patch({ status: 'idle', theyAreTyping: false });
-    }
+    const fresh = this.hasEnded;
+    const replaced = differ(this.open, data.conversation?.id);
+    if (fresh || data.conversation?.id !== this.state.conversation?.id) this.chapter += 1;
+    this.adoptSession(fresh ? { ...data, messages: data.messages ?? [] } : data);
+    // The old socket was subscribed to the old conversation. Start the new one on a new socket.
+    if (fresh || replaced) this.dropSocket(conversationOver());
+    if (fresh) this.patch({ status: 'idle', theyAreTyping: false });
+    if (replaced) this.announceTheNext(true);
     this.reported.clear();
     this.connect();
     return data;
@@ -234,8 +263,20 @@ export class CnctChatClient {
 
   /** Pick up where a reload left off. Resolves to null when there is no session to pick up. */
   async resume(): Promise<CnctChatSession | null> {
+    const data = await this.readBack();
+    if (data && !this.hasEnded) this.connect();
+    return data;
+  }
+
+  /**
+   * The session as the server has it, into the state. Null when the token is dead, and forgotten.
+   * `connected` is a socket that has just signed in, and so belongs to whatever this reads; any other
+   * belongs to the conversation that was here before.
+   */
+  private async readBack({ connected = false } = {}): Promise<CnctChatSession | null> {
     await this.ready;
     if (!this.token) return null;
+    const { chapter, token, heard, hasEnded: over } = this;
     try {
       const timezone = deviceTimeZone();
       const data = (await this.request(
@@ -245,18 +286,48 @@ export class CnctChatClient {
           query: timezone ? { timezone } : {},
         },
       )) as CnctChatSession;
-      this.adoptSession(data);
-      if (data.conversation?.status === 'CLOSED') this.patch({ status: 'ended' });
-      else this.connect();
+      // A new conversation began while this was being read, or the visitor signed in. What it read is
+      // about before.
+      if (chapter !== this.chapter || token !== this.token) return this.token ? data : null;
+      const known = this.open;
+      const last = known ?? this.state.conversation?.id;
+      // They wrote from another of their devices or tabs, and that began the next one.
+      const replaced = differ(last, data.conversation?.id);
+      // It closed while this was being read, so an answer that still calls it open is the older word.
+      if (this.hasEnded && !over && !replaced) return data;
+      this.adoptSession(replaced ? data : this.withNews(data, heard));
+      const closed = this.state.conversation?.status === 'CLOSED';
+      if (replaced) this.chapter += 1;
+      if (closed || (replaced && !connected)) this.dropSocket(conversationOver());
+      if (closed) {
+        this.open = null;
+        this.patch({ status: 'ended', theyAreTyping: false });
+      } else if (this.state.status === 'ended') {
+        this.patch({ status: 'offline' });
+      }
+      // It closed while nobody was connected to hear so. Said now, or an app that acts on `closed`
+      // would leave the customer talking to somebody who has gone.
+      if (replaced && !closed) this.announceTheNext(known !== null);
+      else if (closed && known !== null) this.emit('closed', undefined);
       return data;
     } catch (error) {
       if (error instanceof CnctError && error.code === CnctErrorCode.unauthenticated) {
+        // It is the token that went out with the request that is dead, maybe not the one held now.
+        if (token !== this.token) return this.token ? {} : null;
         this.forgetSession();
         this.patch({ status: 'idle', messages: [], conversation: null, visitor: null });
         return null;
       }
       throw error;
     }
+  }
+
+  /** A session read back, with what was announced of its conversation while it was being read. */
+  private withNews(data: CnctChatSession, since: number): CnctChatSession {
+    if (!data.conversation) return data;
+    const newer = [...this.news].filter(([, { heard }]) => heard > since);
+    const announced = Object.fromEntries(newer.map(([field, { value }]) => [field, value]));
+    return { ...data, conversation: { ...data.conversation, ...announced } };
   }
 
   /**
@@ -269,6 +340,14 @@ export class CnctChatClient {
    * Files are uploaded first, each on its own, with {@link upload}; pass what it resolved to as
    * `attachments` (the bubble can then draw them at once) or just their ids as `attachmentIds`.
    * `replyId` is the id of a flow choice the visitor tapped — {@link choose} does that for you.
+   *
+   * `from: 'assistant'` marks a line of the app's own assistant, copied in so that the team can read
+   * the whole exchange. It counts only on an inbox set up for one.
+   *
+   * **After the conversation has closed, a new one is started and the message goes there**, under the
+   * same `clientKey`. Where the refusal is how this client learns of the close, `closed` is announced
+   * first. A message with files is the exception: they belong to the conversation they were uploaded
+   * to, so it fails with `conversation_closed` and they have to be uploaded again.
    */
   async send(
     body: string,
@@ -277,6 +356,7 @@ export class CnctChatClient {
       attachments?: CnctChatAttachment[];
       attachmentIds?: string[];
       replyId?: string;
+      from?: CnctChatAuthor;
     } = {},
   ): Promise<CnctChatMessage> {
     /**
@@ -308,6 +388,8 @@ export class CnctChatClient {
       );
     }
     const extras = { attachmentIds, ...(options.replyId ? { replyId: options.replyId } : {}) };
+    // Said only when it is not the customer: that is what a message without it already means.
+    const from = options.from === 'assistant' ? { from: options.from } : {};
     this.outbox.set(clientKey, extras);
 
     const already = this.state.messages.find((m) => m.clientKey === clientKey);
@@ -328,6 +410,7 @@ export class CnctChatClient {
               body: text,
               createdAt: new Date().toISOString(),
               clientKey,
+              ...from,
               ...(options.attachments?.length ? { attachments: options.attachments } : {}),
               pending: true,
             } satisfies CnctChatMessage,
@@ -339,31 +422,166 @@ export class CnctChatClient {
       clientKey,
       ...(attachmentIds.length ? { attachmentIds } : {}),
       ...(extras.replyId ? { replyId: extras.replyId } : {}),
+      ...from,
     };
+    const post = () => this.post(wire);
     try {
-      let message: CnctChatMessage;
-      if (this.socket?.readyState === 1 && this.socketSendSupported) {
-        message = await this.sendOverSocket({ type: 'send', id: clientKey, ...wire });
-      } else {
-        /**
-         * The fallback, and it is a real path rather than a formality: it runs against a server
-         * that predates socket sends, and it runs whenever the socket happens to be between
-         * connections. Same endpoint the hosted page uses, same idempotency key.
-         */
-        message = (await this.request(
-          '/api/chat/public/messages',
-          { method: 'POST', body: JSON.stringify(wire) },
-          { codes: { 409: CnctErrorCode.conversationClosed } },
-        )) as CnctChatMessage;
-        this.absorb(message);
+      // Files stay with the conversation they were uploaded to, so what carries them cannot move.
+      // Said here where it is known: the server would keep the words and drop the files in silence.
+      const here = this.state.conversation?.id;
+      const elsewhere =
+        here && attachmentIds.some((id) => (this.uploadedTo.get(id) ?? here) !== here);
+      if (attachmentIds.length && (this.hasEnded || elsewhere)) {
+        throw new CnctError(
+          'These files were uploaded to a conversation that has ended.',
+          CnctErrorCode.conversationClosed,
+        );
       }
+      const message = await (attachmentIds.length
+        ? this.noticingTheEnd(post)
+        : this.inAnOpenConversation(post));
       this.outbox.delete(clientKey);
       return message;
     } catch (error) {
       this.markFailed(clientKey);
       this.setError(error);
+      if (isOver(error)) this.emit('error', error);
       throw error;
     }
+  }
+
+  private async post(wire: CnctWireMessage): Promise<CnctChatMessage> {
+    if (this.socket?.readyState === 1 && this.socketSendSupported) {
+      return this.sendOverSocket({ type: 'send', id: wire.clientKey, ...wire });
+    }
+    /**
+     * The fallback, and it is a real path rather than a formality: it runs against a server that
+     * predates socket sends, and it runs whenever the socket happens to be between connections. Same
+     * endpoint the hosted page uses, same idempotency key.
+     */
+    const message = (await this.request(
+      '/api/chat/public/messages',
+      { method: 'POST', body: JSON.stringify(wire) },
+      { codes: { 409: CnctErrorCode.conversationClosed } },
+    )) as CnctChatMessage;
+    this.absorb(message);
+    return message;
+  }
+
+  /**
+   * Do something to the conversation, in a new one if this one is over — whether that is known
+   * already or the server's refusal is how it comes out. Once: refused again, it fails.
+   */
+  private async inAnOpenConversation<T>(act: () => Promise<T>): Promise<T> {
+    if (!this.hasEnded) {
+      try {
+        return await this.noticingTheEnd(act);
+      } catch (error) {
+        if (!isOver(error)) throw error;
+      }
+    }
+    await this.nextConversation();
+    return this.noticingTheEnd(act);
+  }
+
+  /**
+   * Do something to the conversation. Where it is refused because the conversation is over, and that is
+   * the first anybody here has heard of it, `closed` is announced before the refusal is passed on.
+   *
+   * Where it was the visitor who ended it, what was on its way fails as undelivered instead: that is
+   * not a reason to begin another.
+   */
+  private async noticingTheEnd<T>(act: () => Promise<T>): Promise<T> {
+    const chapter = this.chapter;
+    try {
+      return await act();
+    } catch (error) {
+      if (isOver(error) && chapter === this.chapter && this.state.conversation && !this.hasEnded) {
+        this.heardItClosed();
+      }
+      if (isOver(error) && chapter === this.left) {
+        throw new CnctError(
+          'The conversation was ended before that was sent.',
+          CnctErrorCode.offline,
+        );
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The conversation after the one that has ended. Several messages refused together share one: the
+   * first to get here starts it, and the rest wait for that or find it begun.
+   */
+  private async nextConversation(): Promise<void> {
+    await this.ensureSession();
+    if (this.announced !== this.chapter) {
+      this.announced = this.chapter;
+      this.emit('conversation', this.state.conversation ?? undefined);
+    }
+  }
+
+  /**
+   * Another conversation has taken the place of the one that was here. `closed` is for one this client
+   * had not yet said was over.
+   */
+  private announceTheNext(closed: boolean): void {
+    this.announced = this.chapter;
+    if (closed) this.emit('closed', undefined);
+    this.emit('conversation', this.state.conversation ?? undefined);
+  }
+
+  /** True once this client knows the conversation is over. */
+  private get hasEnded(): boolean {
+    return this.state.status === 'ended' || this.state.conversation?.status === 'CLOSED';
+  }
+
+  /**
+   * **Ask for a person from the team**, where the app's own assistant answers. The chat goes to the
+   * front of the line, and `state.conversation.handover` says whether anybody is online and where the
+   * customer is in it, kept up to date until somebody takes the chat.
+   *
+   * Both fields are optional. `reason` is a line for whoever takes it. `phone` is shown to them as
+   * given and unchecked, and is not matched to anybody's history. CNCT says nothing to the customer:
+   * what they read while they wait is yours.
+   *
+   * Safe to repeat. Starts a conversation where there is none, or where the last one has closed.
+   * `handover_unavailable` where this inbox does not take one, or the server is older than the call.
+   */
+  async handOver(input: { reason?: string; phone?: string } = {}): Promise<CnctChatConversation> {
+    await this.ready;
+    if (!this.token || !this.state.conversation) await this.ensureSession();
+    // A page with no type checking may well give the number as a number.
+    const reason = String(input.reason ?? '').trim();
+    const phone = String(input.phone ?? '').trim();
+    let asked = { chapter: this.chapter, heard: this.heard };
+    const { conversation: answered } = (await this.inAnOpenConversation(() => {
+      asked = { chapter: this.chapter, heard: this.heard };
+      return this.request(
+        '/api/chat/public/handover',
+        {
+          method: 'POST',
+          body: JSON.stringify({ ...(reason ? { reason } : {}), ...(phone ? { phone } : {}) }),
+        },
+        {
+          codes: {
+            404: CnctErrorCode.handoverUnavailable,
+            409: CnctErrorCode.conversationClosed,
+          },
+        },
+      );
+    })) as { conversation?: CnctChatConversation };
+    const conversation = { ...this.state.conversation, ...answered } as CnctChatConversation;
+    // The socket is often quicker than this answer. Somebody may have taken the chat by now, or closed
+    // it, and what was announced since is the newer word.
+    const overtaken = asked.heard !== this.heard && this.state.conversation?.withPerson;
+    if (asked.chapter !== this.chapter || this.hasEnded || overtaken) {
+      return this.state.conversation ?? conversation;
+    }
+    this.patch({ conversation });
+    const now = this.state.conversation ?? conversation;
+    this.emit('conversation', now);
+    return now;
   }
 
   /**
@@ -379,6 +597,7 @@ export class CnctChatClient {
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       ...(extras?.attachmentIds.length ? { attachmentIds: extras.attachmentIds } : {}),
       ...(extras?.replyId ? { replyId: extras.replyId } : {}),
+      ...(message.from ? { from: message.from } : {}),
     });
   }
 
@@ -415,7 +634,8 @@ export class CnctChatClient {
    * JPEG and a large photo is downscaled; see {@link prepareAttachment} — then sent as one
    * multipart part named `file`. `onProgress` is called with 0 to 1 as it goes up.
    *
-   * Needs a session: call {@link ensureSession} first on a conversation nobody has started yet.
+   * Needs a session: call {@link ensureSession} first on a conversation nobody has started yet. After
+   * one that has closed, a new one is started for it.
    */
   async upload(
     file: Blob & { name?: string },
@@ -430,15 +650,26 @@ export class CnctChatClient {
     const filename = options.filename ?? file.name ?? 'file';
     const problem = this.checkAttachment({ size: file.size, type: file.type, name: filename });
     if (problem) throw problem;
+    if (this.hasEnded) await this.nextConversation();
     const prepared = await prepareAttachment(file, { filename, transcoder: this.transcoder });
     if (prepared.blob.size > CnctAttachmentLimits.maxBytes) {
       throw new CnctError(`${prepared.filename} is over 50 MB.`, CnctErrorCode.tooLarge);
     }
 
+    // Read only now: preparing a photo takes long enough for another conversation to have begun.
+    const conversationId = this.state.conversation?.id;
+    return this.noticingTheEnd(() => this.sendUp(prepared, conversationId, options));
+  }
+
+  private async sendUp(
+    prepared: Awaited<ReturnType<typeof prepareAttachment>>,
+    conversationId: string | undefined,
+    options: { onProgress?: (fraction: number) => void; signal?: AbortSignal },
+  ): Promise<CnctChatAttachment> {
     const uploader = this.config.uploader ?? defaultUploader(this.config.fetch);
     const { status, body } = await uploader({
       url: this.config.resolve('/api/chat/public/attachments'),
-      headers: { ...this.config.headers, 'x-chat-token': this.token },
+      headers: { ...this.config.headers, 'x-chat-token': this.token ?? '' },
       file: prepared.blob,
       filename: prepared.filename,
       ...(options.onProgress ? { onProgress: options.onProgress } : {}),
@@ -446,6 +677,7 @@ export class CnctChatClient {
     });
     const data = isObject(body) ? body : {};
     if (status >= 200 && status < 300 && isObject(data.attachment) && data.attachment.id) {
+      if (conversationId) this.uploadedTo.set(String(data.attachment.id), conversationId);
       return data.attachment as unknown as CnctChatAttachment;
     }
     throw chatFailure(status, data, {
@@ -474,10 +706,29 @@ export class CnctChatClient {
   async end(): Promise<void> {
     await this.ready;
     if (!this.token) return;
-    await this.request('/api/chat/public/close', { method: 'POST' });
-    this.closedByUs = true;
-    this.markClosed();
+    const chapter = this.chapter;
+    this.left = chapter;
+    try {
+      await this.request('/api/chat/public/close', { method: 'POST' });
+    } catch (error) {
+      if (this.left === chapter) this.left = null;
+      throw error;
+    }
+    // `chat.closed` gets here before the answer does, and the next conversation may have begun on it.
+    if (chapter !== this.chapter) return;
+    if (this.state.status !== 'ended') this.markClosed();
     this.disconnect();
+  }
+
+  /**
+   * The conversation is over and this is how the client heard, whichever way that was: a frame, or a
+   * refusal. Announced once. The platform hangs up on a conversation that has closed, so the socket goes
+   * now, and what was waiting on it learns why, which is what moves it to a new conversation.
+   */
+  private heardItClosed(): void {
+    this.markClosed();
+    this.dropSocket(conversationOver());
+    this.emit('closed', undefined);
   }
 
   /**
@@ -487,6 +738,7 @@ export class CnctChatClient {
    */
   private markClosed(): void {
     const conversation = this.state.conversation;
+    this.open = null;
     this.patch({
       status: 'ended',
       theyAreTyping: false,
@@ -793,29 +1045,40 @@ export class CnctChatClient {
       this.rejectAllAwaiting(
         new CnctError('The connection dropped before that was sent.', CnctErrorCode.offline),
       );
-      /**
-       * 1008 is what the server closes with when the token did not resolve. Reconnecting would loop
-       * against a credential that will never work, so this is the one close that ends things rather
-       * than backing off.
-       */
-      if (event.code === 1008) {
-        this.forgetSession();
-        this.patch({ status: 'idle' });
-        this.emit('unauthenticated', undefined);
-        return;
-      }
+      if (event.code === 1008) return void this.afterRefusal();
       if (this.state.status !== 'ended') this.patch({ status: 'offline' });
       this.emit('disconnected', undefined);
       this.scheduleReconnect();
     });
   }
 
+  /**
+   * **1008 is the server refusing the handshake, and it does that for two reasons**: the token is dead,
+   * or the conversation closed while nobody was connected. Only reading the session back tells them
+   * apart. A dead token is forgotten, a close is announced, and anything else is tried again after a
+   * pause rather than at once, because whatever refused this one may refuse the next.
+   */
+  private async afterRefusal(): Promise<void> {
+    if (this.state.status !== 'ended') this.patch({ status: 'offline' });
+    try {
+      if (!(await this.readBack())) return this.emit('unauthenticated', undefined);
+    } catch {
+      // Could not ask. The next attempt will.
+    }
+    if (!this.socket && !this.hasEnded) this.scheduleReconnect();
+  }
+
   disconnect(): void {
+    this.dropSocket(new CnctError('Disconnected.', CnctErrorCode.offline));
+  }
+
+  /** `reason` is what a send still waiting on this socket fails with. */
+  private dropSocket(reason: CnctError): void {
     this.closedByUs = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.stopKeepAlive();
-    this.rejectAllAwaiting(new CnctError('Disconnected.', CnctErrorCode.offline));
+    this.rejectAllAwaiting(reason);
     const socket = this.socket;
     // Cleared first: it is what the handlers above read to tell a live socket from an abandoned one.
     this.socket = null;
@@ -849,7 +1112,7 @@ export class CnctChatClient {
          * anything said while this socket was down is missing — and there is no way to know how much.
          * Refetching the transcript is the only answer that cannot be subtly wrong.
          */
-        void this.resume().catch(() => {});
+        void this.readBack({ connected: true }).catch(() => {});
         this.emit('connected', undefined);
         return;
       }
@@ -871,6 +1134,12 @@ export class CnctChatClient {
         if (pending) {
           clearTimeout(pending.timer);
           this.awaiting.delete(frame.id);
+          if (isOver(error)) {
+            // Not a failure yet: the send that is waiting takes it to a new conversation, or says why
+            // it cannot.
+            pending.reject(error);
+            return;
+          }
           // Leave the optimistic bubble in place but mark it, so a UI can offer a retry rather than
           // making the words the person typed disappear.
           this.markFailed(frame.id);
@@ -933,13 +1202,17 @@ export class CnctChatClient {
           ...changes,
         } as CnctChatConversation;
         this.patch({ conversation });
-        this.emit('conversation', conversation);
+        this.heard += 1;
+        for (const [field, value] of Object.entries(changes)) {
+          this.news.set(field, { heard: this.heard, value });
+        }
+        this.emit('conversation', this.state.conversation ?? undefined);
+        // The platform says it this way first, and `chat.closed` straight after.
+        if (conversation.status === 'CLOSED') this.heardItClosed();
         return;
       }
       case 'chat.closed':
-        this.closedByUs = true;
-        this.markClosed();
-        this.emit('closed', undefined);
+        this.heardItClosed();
         return;
       default:
         // An unknown frame is a newer server talking, not an error. Ignored on purpose.
@@ -947,14 +1220,9 @@ export class CnctChatClient {
     }
   }
 
-  private sendOverSocket(frame: {
-    type: string;
-    id: string;
-    body: string;
-    clientKey: string;
-    attachmentIds?: string[];
-    replyId?: string;
-  }): Promise<CnctChatMessage> {
+  private sendOverSocket(
+    frame: { type: string; id: string } & CnctWireMessage,
+  ): Promise<CnctChatMessage> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.awaiting.delete(frame.id);
@@ -1043,7 +1311,7 @@ export class CnctChatClient {
     this.patch({ messages });
   }
 
-  private adoptSession(data: CnctChatSession, options: { keepLocal?: boolean } = {}): void {
+  private adoptSession(data: CnctChatSession): void {
     if (data.token) {
       this.token = data.token;
       this.persist(data.token);
@@ -1051,11 +1319,7 @@ export class CnctChatClient {
     this.patch({
       visitor: data.visitor ?? this.state.visitor,
       conversation: data.conversation ?? this.state.conversation,
-      messages: data.messages
-        ? options.keepLocal === false
-          ? data.messages
-          : this.withUnsent(data.messages)
-        : this.state.messages,
+      messages: data.messages ? this.withUnsent(data.messages) : this.state.messages,
       error: null,
     });
   }
@@ -1067,7 +1331,8 @@ export class CnctChatClient {
    * A refetched transcript is the truth about what was *stored*, and a message that never arrived
    * is, rightly, not in it. Replacing the list wholesale made a failed message, and its retry
    * button, vanish the moment the socket reconnected — which is exactly when a visitor whose message
-   * failed for want of a network would reach for it.
+   * failed for want of a network would reach for it. The same goes for a new conversation: the old
+   * transcript stays behind, and what the server never got comes along.
    */
   private withUnsent(stored: CnctChatMessage[]): CnctChatMessage[] {
     const keys = new Set(stored.map((m) => m.clientKey).filter(Boolean));
@@ -1080,6 +1345,7 @@ export class CnctChatClient {
 
   private forgetSession(): void {
     this.token = null;
+    this.open = null;
     // A store that fails to forget is not a reason to fail the call it happened during.
     void Promise.resolve(this.store.clear(this.storageKey)).catch(() => {});
   }
@@ -1109,6 +1375,10 @@ export class CnctChatClient {
 
   private patch(next: Partial<CnctChatState>): void {
     this._state = { ...this._state, ...next };
+    if (this._state.conversation) {
+      this._state.conversation = settled(this._state.conversation);
+      if (!this.hasEnded) this.open = this._state.conversation.id ?? '';
+    }
     this.emit('change', this._state);
   }
 
@@ -1122,6 +1392,35 @@ export class CnctChatClient {
       }
     }
   }
+}
+
+/** Two conversations, as far as their ids say. A server from before they had ids says nothing. */
+const differ = (one?: string | null, other?: string | null): boolean =>
+  Boolean(one && other && one !== other);
+
+/**
+ * Where the app's own assistant answers, the team has the conversation from the hand-over until it
+ * closes. The server says so only once somebody has taken it, and goes on naming them after.
+ */
+const settled = (conversation: CnctChatConversation): CnctChatConversation => {
+  const { handover, status } = conversation;
+  if (!handover) return conversation;
+  if (status !== 'CLOSED')
+    return handover.waiting ? { ...conversation, withPerson: true } : conversation;
+  return {
+    ...conversation,
+    withPerson: false,
+    handover: { ...handover, waiting: false, position: null },
+  };
+};
+
+/** What `POST /messages` and the socket's `send` frame both take. */
+interface CnctWireMessage {
+  body: string;
+  clientKey: string;
+  attachmentIds?: string[];
+  replyId?: string;
+  from?: CnctChatAuthor;
 }
 
 export interface CnctChatClientOptions {
@@ -1162,6 +1461,21 @@ function chatFailure(
             : CnctErrorCode.requestFailed));
   return new CnctError(message, code, status, data);
 }
+
+/**
+ * The conversation being written to is not the visitor's any more: it closed, or a newer one has taken
+ * its place on another of their devices.
+ */
+function isOver(error: unknown): error is CnctError {
+  return (
+    error instanceof CnctError &&
+    (error.code === CnctErrorCode.conversationClosed ||
+      error.code === CnctErrorCode.conversationChanged)
+  );
+}
+
+const conversationOver = () =>
+  new CnctError('This conversation has ended.', CnctErrorCode.conversationClosed);
 
 /** The device's IANA time zone, or undefined where the runtime will not say. */
 function deviceTimeZone(): string | undefined {

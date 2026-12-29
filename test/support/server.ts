@@ -26,6 +26,19 @@ export interface MockCnct {
   uploads: { id: string; field: string; filename: string; type: string; bytes: Uint8Array }[];
   /** What `boot()` answers with, beyond the basics. Replace to test a different inbox. */
   inbox: Record<string, unknown>;
+  /**
+   * How the chat stands with the team, on an inbox where the app's own assistant answers. Null is any
+   * other inbox: nothing carries it, and a hand-over is refused.
+   */
+  handover: Record<string, unknown> | null;
+  /** Every socket refused, by a server whose sessions are otherwise fine. */
+  refuseSockets: boolean;
+  /** Bodies the socket takes and never answers, as when the connection dies under a send. */
+  unanswered: string[];
+  /** Somebody on the team takes the conversation. */
+  takeConversation(): void;
+  /** An operator closes the conversation. Unsaid, it is one the visitor's app did not hear about. */
+  endConversation(options?: { silently?: boolean }): void;
   close(): Promise<void>;
 }
 
@@ -47,11 +60,18 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
   const tokens = new Set([TOKEN]);
   let conversationNumber = 1;
   const closed = { value: false };
+  const taken = { value: false };
+  const handover: { value: Record<string, unknown> | null } = { value: null };
+  /** Which conversation each socket was opened on: the platform binds one to the other. */
+  const boundTo = new WeakMap<NodeWebSocket, number>();
   const conversation = () => ({
     id: `conv_${conversationNumber}`,
     status: closed.value ? 'CLOSED' : 'OPEN',
     startedAt: '2026-09-19T08:00:00.000Z',
-    withPerson: false,
+    // Only once somebody has taken it, and after the close as well.
+    withPerson: taken.value,
+    ...(taken.value ? { assignee: { kind: 'person', name: 'Sara' } } : {}),
+    ...(handover.value ? { handover: handover.value } : {}),
     ...(closed.value ? { closedAt: '2026-09-19T09:00:00.000Z', ratable: true, rating: null } : {}),
   });
   const inbox: { value: Record<string, unknown> } = {
@@ -66,7 +86,12 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
       },
     },
   };
-  const store = (input: { body: string; clientKey?: string; attachmentIds?: string[] }) => {
+  const store = (input: {
+    body: string;
+    clientKey?: string;
+    attachmentIds?: string[];
+    from?: string;
+  }) => {
     const stored = {
       id: `msg_${messages.length + 1}`,
       speaker: 'CALLER',
@@ -75,6 +100,7 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
       body: input.body,
       createdAt: new Date(Date.now() + messages.length).toISOString(),
       clientKey: input.clientKey ?? null,
+      ...(input.from === 'assistant' && handover.value ? { from: 'assistant' } : {}),
       attachments: (input.attachmentIds ?? [])
         .map((id) => uploads.find((upload) => upload.id === id))
         .filter(Boolean)
@@ -90,9 +116,23 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
     return stored;
   };
 
+  /** The platform's order: the status, the close, and then it hangs up. */
+  const hearOfTheClose = (ws: NodeWebSocket) => {
+    if (ws.readyState !== ws.OPEN) return;
+    const say = (type: string, payload: unknown) => ws.send(JSON.stringify({ type, payload }));
+    say('chat.conversation.updated', {
+      status: 'CLOSED',
+      withPerson: conversation().withPerson,
+    });
+    say('chat.closed', {});
+    ws.close(1000, 'Conversation closed');
+  };
+
+  const unanswered: string[] = [];
   const state = {
     accepts: ['ping', 'typing', 'send'] as string[],
     acceptToken: true,
+    refuseSockets: false,
   };
 
   const server: Server = createServer((request, response) => {
@@ -126,7 +166,7 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
     }
 
     const token = request.headers['x-chat-token'];
-    const authorized = typeof token === 'string' && tokens.has(token);
+    const authorized = state.acceptToken && typeof token === 'string' && tokens.has(token);
 
     // ── Chat ───────────────────────────────────────────────────────────────────────────────────
     if (request.method === 'GET' && path === '/api/chat/public/session') {
@@ -185,6 +225,7 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
     }
     if (request.method === 'POST' && path === '/api/chat/public/attachments') {
       if (!authorized) return json(response, 401, { error: 'Unauthenticated' });
+      if (closed.value) return json(response, 409, { error: 'This conversation has ended.' });
       // Parsed by the platform's own rules for multipart rather than by string matching, so a
       // malformed body is refused here exactly as it would be there.
       const form = await new Response(new Uint8Array(bytes), {
@@ -242,6 +283,8 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
       if (authorized && closed.value) {
         conversationNumber += 1;
         closed.value = false;
+        taken.value = false;
+        if (handover.value) handover.value = { ...handover.value, waiting: false, position: null };
         messages.length = 0;
       }
       return json(response, 200, {
@@ -254,6 +297,8 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
     if (request.method === 'POST' && path === '/api/chat/public/messages') {
       if (!authorized) return json(response, 401, { error: 'Unauthenticated' });
       const input = body as { body: string; clientKey?: string; attachmentIds?: string[] };
+      // No code on this one, as on the platform: the status is all it says.
+      if (closed.value) return json(response, 409, { error: 'This conversation has ended.' });
       if (!input.body && !input.attachmentIds?.length) {
         return json(response, 400, { error: 'Say something, or send a file.', code: 'invalid' });
       }
@@ -262,9 +307,27 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
       if (existing) return json(response, 200, existing);
       return json(response, 200, store(input));
     }
+    if (request.method === 'POST' && path === '/api/chat/public/handover') {
+      if (!authorized) return json(response, 401, { error: 'Unauthenticated' });
+      if (!handover.value) {
+        return json(response, 409, {
+          error: 'This chat cannot be handed over from the app.',
+          code: 'handover_unavailable',
+        });
+      }
+      if (closed.value) {
+        return json(response, 409, {
+          error: 'This conversation has ended.',
+          code: 'conversation_closed',
+        });
+      }
+      handover.value = { ...handover.value, waiting: true, position: 3 };
+      return json(response, 200, { conversation: conversation() });
+    }
     if (request.method === 'POST' && path === '/api/chat/public/close') {
       if (!authorized) return json(response, 401, { error: 'Unauthenticated' });
       closed.value = true;
+      sockets.forEach(hearOfTheClose);
       return json(response, 200, { ok: true });
     }
     if (request.method === 'GET' && path.startsWith('/api/chat/public/attachments/')) {
@@ -315,15 +378,31 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
         const frame = safeParse(String(data)) as Record<string, unknown> | undefined;
         if (!frame) return;
         if (frame.type === 'auth') {
-          if (!state.acceptToken || !tokens.has(String(frame.token))) {
+          if (state.refuseSockets || !state.acceptToken || !tokens.has(String(frame.token))) {
             return ws.close(1008, 'Unauthenticated');
           }
+          // The platform will not sign a socket in to a conversation that has closed, and says so
+          // with the code it uses for a dead token.
+          if (closed.value) return ws.close(1008, 'Unauthorized');
+          boundTo.set(ws, conversationNumber);
           return ws.send(JSON.stringify({ type: 'authenticated', accepts: state.accepts }));
         }
         if (frame.type === 'ping') return ws.send(JSON.stringify({ type: 'pong' }));
         if (frame.type === 'send') {
+          if (unanswered.includes(String(frame.body))) return;
+          const refuse = (code: string, error: string) =>
+            ws.send(JSON.stringify({ type: 'error', id: frame.id, code, error }));
+          if (boundTo.get(ws) !== conversationNumber) {
+            return refuse('conversation_changed', 'This chat moved on. Reload to continue.');
+          }
+          if (closed.value) return refuse('conversation_closed', 'This conversation has ended.');
           const stored = store(
-            frame as { body: string; clientKey?: string; attachmentIds?: string[] },
+            frame as {
+              body: string;
+              clientKey?: string;
+              attachmentIds?: string[];
+              from?: string;
+            },
           );
           return ws.send(JSON.stringify({ type: 'ack', id: frame.id, message: stored }));
         }
@@ -357,6 +436,12 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
     set accepts(value: string[]) {
       state.accepts = value;
     },
+    get refuseSockets() {
+      return state.refuseSockets;
+    },
+    set refuseSockets(value: boolean) {
+      state.refuseSockets = value;
+    },
     get acceptToken() {
       return state.acceptToken;
     },
@@ -370,6 +455,27 @@ export async function startMockCnct(options: { prefix?: string } = {}): Promise<
     },
     set inbox(value: Record<string, unknown>) {
       inbox.value = value;
+    },
+    unanswered,
+    get handover() {
+      return handover.value;
+    },
+    set handover(value: Record<string, unknown> | null) {
+      handover.value = value;
+    },
+    takeConversation: () => {
+      taken.value = true;
+      handover.value = { waiting: false, agentsOnline: true, position: null };
+      const { status, withPerson, assignee } = conversation() as Record<string, unknown>;
+      const payload = { status, withPerson, assignee, handover: handover.value };
+      const frame = JSON.stringify({ type: 'chat.conversation.updated', payload });
+      sockets.forEach((ws) => ws.send(frame));
+    },
+    endConversation: ({ silently = false } = {}) => {
+      closed.value = true;
+      if (!silently) {
+        sockets.forEach(hearOfTheClose);
+      }
     },
     close: async () => {
       sockets.forEach((ws) => ws.terminate());

@@ -396,6 +396,21 @@ describe('sending', () => {
     expect(box.inputMode).toBe('email');
   });
 
+  it('draws a line the app sent for its own assistant on the team’s side', async () => {
+    const chat = mount({
+      client: fakeChat({
+        messages: [
+          said('CALLER', 'Why did my bill go up?'),
+          said('CALLER', 'You added roaming on the 3rd.', { from: 'assistant' }),
+        ],
+      }).client,
+    });
+    await opened(chat);
+    expect(texts(chat, '.group.you .msg .line')).toEqual(['Why did my bill go up?']);
+    expect(texts(chat, '.group.them .msg .line')).toEqual(['You added roaming on the 3rd.']);
+    expect(texts(chat, '.group.them .byline .chip')).toEqual(['AI']);
+  });
+
   it('offers the assistant’s suggestions as chips that send', async () => {
     const answer = said('AI', 'Anything else?', { suggestions: ['Opening hours', 'Prices'] });
     const server = fakeChat({ messages: [answer] });
