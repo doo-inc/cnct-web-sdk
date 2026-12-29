@@ -659,6 +659,20 @@ describe('the end of a conversation', () => {
     ]);
   });
 
+  it('says each conversation ended, the one after a replaced one included', async () => {
+    const server = fakeChat({ messages: [said('CALLER', 'Hi')] });
+    const events: CnctChatEvent[] = [];
+    const chat = mount({ client: server.client, onEvent: (event) => events.push(event) });
+    await opened(chat);
+    const ended = () => events.filter((event) => event.type === 'ended').length;
+    // Begun from another of their tabs, which also ended the one this page had.
+    server.conversation.id = 'conv_2';
+    await server.client.resume();
+    expect(ended()).toBe(1);
+    server.push({ type: 'chat.closed', payload: {} });
+    await until(() => ended() === 2, 'the second end');
+  });
+
   it('asks an anonymous visitor who has spoken for a name, and thanks them', async () => {
     const server = fakeChat({
       visitor: { anonymous: true },

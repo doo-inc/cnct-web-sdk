@@ -304,7 +304,10 @@ export class CnctChatView {
     }
     this.offClient = [
       this.client.on('change', () => this.render()),
-      this.client.on('closed', () => this.reportEnded()),
+      // With a conversation open, the one that closed is the one before it.
+      this.client.on('closed', () =>
+        this.reportEnded(this.live ? `before ${this.state.conversation?.id}` : undefined),
+      ),
       this.client.on('unauthenticated', () => {
         this.fresh = true;
         this.screen = this.wantsDetails() ? 'details' : 'chat';
@@ -601,8 +604,7 @@ export class CnctChatView {
     this.paint();
   }
 
-  private reportEnded(): void {
-    const id = this.state.conversation?.id ?? 'current';
+  private reportEnded(id = this.state.conversation?.id ?? 'current'): void {
     if (this.endedReported === id) return;
     this.endedReported = id;
     for (const one of this.picked) one.controller.abort();

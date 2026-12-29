@@ -298,7 +298,12 @@ export class CnctChatClient {
       this.adoptSession(replaced ? data : this.withNews(data, heard));
       const closed = this.state.conversation?.status === 'CLOSED';
       if (replaced) this.chapter += 1;
-      if (closed || (replaced && !connected)) this.dropSocket(conversationOver());
+      if (closed || (replaced && !connected)) {
+        const { closedByUs } = this;
+        this.dropSocket(conversationOver());
+        // Only the old connection is finished with. The next conversation still wants one.
+        if (!closed) this.closedByUs = closedByUs;
+      }
       if (closed) {
         this.open = null;
         this.patch({ status: 'ended', theyAreTyping: false });

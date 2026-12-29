@@ -757,6 +757,35 @@ describe('a close nobody was connected to hear', () => {
     await until(() => chat.state.status === 'live');
   });
 
+  it('connects to the next one where a refused connection is how it comes out', async () => {
+    const chat = await started();
+    const { said } = watch(chat);
+    cnct.refuseSockets = true;
+    await moveOn();
+    cnct.sockets.forEach((ws) => ws.terminate());
+    await until(() => chat.state.conversation?.id === 'conv_2');
+    cnct.refuseSockets = false;
+    await until(() => chat.state.status === 'live');
+    expect(said).toEqual(['closed', 'conversation conv_2']);
+  });
+
+  it('stays disconnected where the app let go while it was being read back', async () => {
+    const late = holding((url, init) => url.includes('/public/session') && !init?.method);
+    const chat = await started({ fetch: late.fetch });
+    cnct.refuseSockets = true;
+    await moveOn();
+    late.hold();
+    const before = asked('/api/chat/public/session', 'GET').length;
+    cnct.sockets.forEach((ws) => ws.terminate());
+    await until(() => asked('/api/chat/public/session', 'GET').length > before);
+    chat.disconnect();
+    cnct.refuseSockets = false;
+    late.letGo();
+    await until(() => chat.state.conversation?.id === 'conv_2');
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(cnct.sockets).toHaveLength(0);
+  });
+
   it('is announced when the session is read back, once', async () => {
     const chat = await started();
     const { said } = watch(chat);
