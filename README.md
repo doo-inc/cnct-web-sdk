@@ -61,7 +61,7 @@ no key and no network, and has switches for language, appearance and a custom th
 ## Install
 
 ```bash
-npm install github:doo-inc/cnct-web-sdk#v1.1.0
+npm install github:doo-inc/cnct-web-sdk#v1.1.1
 ```
 
 Pin a tag rather than `main` — [the latest is here](https://github.com/doo-inc/cnct-web-sdk/releases/latest).
@@ -72,7 +72,7 @@ Where there is no `git` — an Alpine container, most CI images — npm cannot r
 dependency at all. Every release attaches a packed tarball for exactly that case:
 
 ```bash
-npm install https://github.com/doo-inc/cnct-web-sdk/releases/download/v1.1.0/cnct-web-sdk-1.1.0.tgz
+npm install https://github.com/doo-inc/cnct-web-sdk/releases/download/v1.1.1/cnct-web-sdk-1.1.1.tgz
 ```
 
 For a page with no build step, the CNCT host serves a bundled copy of the headless chat client:

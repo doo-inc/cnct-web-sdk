@@ -86,6 +86,7 @@ export class CnctChatClient {
       resolve: (message: CnctChatMessage) => void;
       reject: (error: CnctError) => void;
       timer: ReturnType<typeof setTimeout>;
+      frame: string;
     }
   >();
 
@@ -94,6 +95,13 @@ export class CnctChatClient {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  /** Runs while the server owes this socket an answer: to the handshake, or to a ping. */
+  private answerTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When this socket last said anything, or was opened. */
+  private heardAt = 0;
+  /** From a socket that took sends going quiet to the next one signing in. What is sent waits for it. */
+  private replacing = false;
+  private reloadTimer: ReturnType<typeof setTimeout> | null = null;
   private typingClearTimer: ReturnType<typeof setTimeout> | null = null;
   private lastTypingSentAt = 0;
   private socketSendSupported = false;
@@ -264,7 +272,10 @@ export class CnctChatClient {
   /** Pick up where a reload left off. Resolves to null when there is no session to pick up. */
   async resume(): Promise<CnctChatSession | null> {
     const data = await this.readBack();
-    if (data && !this.hasEnded) this.connect();
+    if (data && !this.hasEnded) {
+      this.doubtTheLine();
+      this.connect();
+    }
     return data;
   }
 
@@ -273,7 +284,10 @@ export class CnctChatClient {
    * `connected` is a socket that has just signed in, and so belongs to whatever this reads; any other
    * belongs to the conversation that was here before.
    */
-  private async readBack({ connected = false } = {}): Promise<CnctChatSession | null> {
+  private async readBack({
+    connected = false,
+    withinMs = this.config.connectTimeoutMs,
+  } = {}): Promise<CnctChatSession | null> {
     await this.ready;
     if (!this.token) return null;
     const { chapter, token, heard, hasEnded: over } = this;
@@ -284,6 +298,7 @@ export class CnctChatClient {
         {},
         {
           query: timezone ? { timezone } : {},
+          withinMs,
         },
       )) as CnctChatSession;
       // A new conversation began while this was being read, or the visitor signed in. What it read is
@@ -456,7 +471,7 @@ export class CnctChatClient {
   }
 
   private async post(wire: CnctWireMessage): Promise<CnctChatMessage> {
-    if (this.socket?.readyState === 1 && this.socketSendSupported) {
+    if (this.replacing || (this.socket?.readyState === 1 && this.socketSendSupported)) {
       return this.sendOverSocket({ type: 'send', id: wire.clientKey, ...wire });
     }
     /**
@@ -998,11 +1013,15 @@ export class CnctChatClient {
     try {
       opened = this.openSocket();
     } catch (error) {
+      this.rejectAllAwaiting(notSent());
       if (error instanceof CnctError && error.code === CnctErrorCode.missingCredential) throw error;
       this.scheduleReconnect();
       return;
     }
     this.socket = opened;
+    this.stopKeepAlive();
+    this.heardAt = Date.now();
+    this.expectAnswer(this.config.connectTimeoutMs);
 
     opened.addEventListener('open', () => {
       /**
@@ -1013,15 +1032,13 @@ export class CnctChatClient {
        */
       if (this.socket !== opened) return void opened.close(1000, 'Client closed');
       opened.send(JSON.stringify({ type: 'auth', token: this.token }));
-      this.stopKeepAlive();
       // Quiet connections get closed by proxies long before they get closed by anybody's intent.
-      this.keepAliveTimer = setInterval(() => {
-        if (opened.readyState === 1) opened.send(JSON.stringify({ type: 'ping' }));
-      }, 25000);
+      this.keepAliveTimer = setInterval(() => this.ping(), PING_EVERY_MS);
     });
 
     opened.addEventListener('message', (event: MessageEvent) => {
       if (this.socket !== opened) return;
+      this.heardFromTheServer();
       let frame: Record<string, any>;
       try {
         frame = JSON.parse(String(event.data));
@@ -1051,14 +1068,68 @@ export class CnctChatClient {
       this.stopKeepAlive();
       this.socket = null;
       this.socketSendSupported = false;
-      this.rejectAllAwaiting(
-        new CnctError('The connection dropped before that was sent.', CnctErrorCode.offline),
-      );
+      this.rejectAllAwaiting(notSent());
       if (event.code === 1008) return void this.afterRefusal();
-      if (this.state.status !== 'ended') this.patch({ status: 'offline' });
-      this.emit('disconnected', undefined);
-      this.scheduleReconnect();
+      this.lineLost();
     });
+  }
+
+  private lineLost(): void {
+    if (this.state.status !== 'ended') this.patch({ status: 'offline' });
+    this.emit('disconnected', undefined);
+    this.scheduleReconnect();
+  }
+
+  /**
+   * **A connection can die without either end being told**: a phone changes networks, or sleeps past
+   * what the carrier keeps open. The socket goes on calling itself open, whatever is sent on it is
+   * lost, and nothing arrives. So the server owes an answer to the handshake and to every ping, and a
+   * socket that does not give one in time is let go of and replaced.
+   */
+  private expectAnswer(withinMs: number): void {
+    this.answerTimer = setTimeout(() => this.lineWentQuiet(), withinMs);
+  }
+
+  private heardFromTheServer(): void {
+    this.heardAt = Date.now();
+    if (this.answerTimer) clearTimeout(this.answerTimer);
+    this.answerTimer = null;
+  }
+
+  /** Asks for a sign of life, unless one is owed already: the earlier question keeps its deadline. */
+  private ping(): void {
+    if (this.socket?.readyState !== 1 || this.answerTimer) return;
+    this.socket.send(JSON.stringify({ type: 'ping' }));
+    this.expectAnswer(ANSWER_WITHIN_MS);
+  }
+
+  /**
+   * What was being sent on it is sent again on the next one, under the same `clientKey`, rather than
+   * failed: a retry would go over HTTP, on a connection that may well have died with this one. Not where
+   * it never signed in. Some networks swallow every socket, and HTTP is what works there.
+   */
+  private lineWentQuiet(): void {
+    const quiet = this.socket;
+    if (!quiet) return;
+    this.config.logger?.('warning', 'the chat socket stopped answering; opening another');
+    this.stopKeepAlive();
+    this.socket = null;
+    if (this.socketSendSupported) this.replacing = true;
+    else this.rejectAllAwaiting(notSent());
+    this.socketSendSupported = false;
+    // One still in its handshake is closed by its own `open`, as in `dropSocket`.
+    if (quiet.readyState === 1) quiet.close(1000, 'Stopped answering');
+    this.lineLost();
+  }
+
+  /**
+   * **Back from the background**, where no timer runs. A socket not heard from for longer than a ping
+   * and its answer take is replaced at once; one that spoke more recently is asked.
+   */
+  private doubtTheLine(): void {
+    const quietFor = Date.now() - this.heardAt;
+    if (quietFor > PING_EVERY_MS + ANSWER_WITHIN_MS) this.lineWentQuiet();
+    else this.ping();
   }
 
   /**
@@ -1091,6 +1162,8 @@ export class CnctChatClient {
     const socket = this.socket;
     // Cleared first: it is what the handlers above read to tell a live socket from an abandoned one.
     this.socket = null;
+    // The next one has to offer it again: until it has signed in, it takes nothing.
+    this.socketSendSupported = false;
     // `readyState` 0 is a handshake still in flight, and closing one raises under `ws`. The `open`
     // handler closes it instead, on the tick where doing so is legal everywhere.
     if (socket && socket.readyState === 1) socket.close(1000, 'Client closed');
@@ -1121,7 +1194,8 @@ export class CnctChatClient {
          * anything said while this socket was down is missing — and there is no way to know how much.
          * Refetching the transcript is the only answer that cannot be subtly wrong.
          */
-        void this.readBack({ connected: true }).catch(() => {});
+        this.reload(this.replacing);
+        this.sendWhatWaited();
         this.emit('connected', undefined);
         return;
       }
@@ -1239,16 +1313,43 @@ export class CnctChatClient {
         // Safe to say "retry": the clientKey means a second attempt cannot double-post.
         reject(new CnctError('That message has not been acknowledged yet.', CnctErrorCode.timeout));
       }, this.config.sendTimeoutMs);
-      this.awaiting.set(frame.id, { resolve, reject, timer });
-      this.socket?.send(JSON.stringify(frame));
+      const wire = JSON.stringify(frame);
+      this.awaiting.set(frame.id, { resolve, reject, timer, frame: wire });
+      if (this.replacing) return;
+      this.socket?.send(wire);
+      // Answered at once by a server that is only slow to store it, so a dead line is told from that.
+      this.ping();
+    });
+  }
+
+  /** What a socket that went quiet never answered, and what was sent until this one signed in. */
+  private sendWhatWaited(): void {
+    this.replacing = false;
+    if (!this.awaiting.size) return;
+    for (const { frame } of this.awaiting.values()) this.socket?.send(frame);
+    this.ping();
+  }
+
+  /**
+   * Until it works, for as long as this socket is the one in use.
+   *
+   * `afterQuiet`: what killed the last socket may have killed the connections `fetch` keeps as well, and
+   * the first request on one of those only times out. A page has no way to be rid of them, so the first
+   * attempts are given less time.
+   */
+  private reload(afterQuiet: boolean, attempt = 0): void {
+    const line = this.socket;
+    const limit = this.config.connectTimeoutMs;
+    const withinMs = afterQuiet ? Math.min(limit, 5000 * 2 ** attempt) : limit;
+    this.readBack({ connected: true, withinMs }).catch(() => {
+      if (this.socket !== line || !line) return;
+      this.reloadTimer = setTimeout(() => this.reload(afterQuiet, attempt + 1), pause(attempt));
     });
   }
 
   private scheduleReconnect(): void {
     if (this.closedByUs || this.reconnectTimer) return;
-    // Exponential with a ceiling and jitter — a hundred tabs recovering from the same blip should not
-    // arrive in the same millisecond.
-    const wait = Math.min(30000, 500 * 2 ** this.reconnectAttempt) * (0.7 + Math.random() * 0.6);
+    const wait = pause(this.reconnectAttempt);
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -1259,9 +1360,14 @@ export class CnctChatClient {
   private stopKeepAlive(): void {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
     this.keepAliveTimer = null;
+    if (this.answerTimer) clearTimeout(this.answerTimer);
+    this.answerTimer = null;
+    if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    this.reloadTimer = null;
   }
 
   private rejectAllAwaiting(error: CnctError): void {
+    this.replacing = false;
     for (const [, pending] of this.awaiting) {
       clearTimeout(pending.timer);
       pending.reject(error);
@@ -1274,11 +1380,16 @@ export class CnctChatClient {
   private async request(
     path: string,
     init: RequestInit = {},
-    options: { query?: Record<string, unknown>; codes?: Record<number, string> } = {},
+    options: {
+      query?: Record<string, unknown>;
+      codes?: Record<number, string>;
+      withinMs?: number;
+    } = {},
   ): Promise<unknown> {
     let response: Response;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.config.connectTimeoutMs);
+    const withinMs = options.withinMs ?? this.config.connectTimeoutMs;
+    const timer = setTimeout(() => controller.abort(), withinMs);
     try {
       response = await this.config.fetch(this.config.resolve(path, options.query), {
         ...init,
@@ -1406,6 +1517,20 @@ export class CnctChatClient {
 /** Two conversations, as far as their ids say. A server from before they had ids says nothing. */
 const differ = (one?: string | null, other?: string | null): boolean =>
   Boolean(one && other && one !== other);
+
+const notSent = () =>
+  new CnctError('The connection dropped before that was sent.', CnctErrorCode.offline);
+
+const PING_EVERY_MS = 25000;
+/** How long the server has to answer a ping before the connection is taken for dead. */
+const ANSWER_WITHIN_MS = 10000;
+
+/**
+ * Before another attempt: exponential with a ceiling and jitter. A hundred tabs recovering from the same
+ * blip should not arrive in the same millisecond.
+ */
+const pause = (attempt: number) =>
+  Math.min(30000, 500 * 2 ** attempt) * (0.7 + Math.random() * 0.6);
 
 /**
  * Where the app's own assistant answers, the team has the conversation from the hand-over until it
