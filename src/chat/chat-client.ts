@@ -655,8 +655,17 @@ export class CnctChatClient {
     const filename = options.filename ?? file.name ?? 'file';
     const problem = this.checkAttachment({ size: file.size, type: file.type, name: filename });
     if (problem) throw problem;
+    if (options.signal?.aborted) {
+      throw new CnctError('The upload was cancelled.', CnctErrorCode.cancelled);
+    }
     if (this.hasEnded) await this.nextConversation();
+    if (options.signal?.aborted) {
+      throw new CnctError('The upload was cancelled.', CnctErrorCode.cancelled);
+    }
     const prepared = await prepareAttachment(file, { filename, transcoder: this.transcoder });
+    if (options.signal?.aborted) {
+      throw new CnctError('The upload was cancelled.', CnctErrorCode.cancelled);
+    }
     if (prepared.blob.size > CnctAttachmentLimits.maxBytes) {
       throw new CnctError(`${prepared.filename} is over 50 MB.`, CnctErrorCode.tooLarge);
     }

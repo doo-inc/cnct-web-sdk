@@ -320,14 +320,22 @@ export function defaultUploader(
 /** The browser path. One `file` part in a `FormData`, which sets its own boundary. */
 export const xhrUploader: CnctUploader = (request) =>
   new Promise((resolve, reject) => {
+    // Per the XHR spec, abort() before send() does not fire the 'abort' event; reject directly so
+    // an already-cancelled upload settles instead of hanging forever.
+    if (request.signal?.aborted) {
+      return reject(new CnctError('The upload was cancelled.', CnctErrorCode.cancelled));
+    }
     const xhr = new XMLHttpRequest();
     xhr.open('POST', request.url);
     for (const [name, value] of Object.entries(request.headers)) xhr.setRequestHeader(name, value);
+    const onAbort = () => xhr.abort();
+    const detach = () => request.signal?.removeEventListener('abort', onAbort);
     xhr.upload.addEventListener('progress', (event) => {
       if (event.lengthComputable && event.total > 0)
         request.onProgress?.(event.loaded / event.total);
     });
     xhr.addEventListener('load', () => {
+      detach();
       let body: unknown = {};
       try {
         body = JSON.parse(xhr.responseText || '{}');
@@ -337,16 +345,15 @@ export const xhrUploader: CnctUploader = (request) =>
       if (xhr.status >= 200 && xhr.status < 300) request.onProgress?.(1);
       resolve({ status: xhr.status, body });
     });
-    xhr.addEventListener('error', () =>
-      reject(new CnctError('Could not reach the chat service.', CnctErrorCode.offline)),
-    );
-    xhr.addEventListener('abort', () =>
-      reject(new CnctError('The upload was cancelled.', CnctErrorCode.cancelled)),
-    );
-    if (request.signal) {
-      if (request.signal.aborted) return xhr.abort();
-      request.signal.addEventListener('abort', () => xhr.abort(), { once: true });
-    }
+    xhr.addEventListener('error', () => {
+      detach();
+      reject(new CnctError('Could not reach the chat service.', CnctErrorCode.offline));
+    });
+    xhr.addEventListener('abort', () => {
+      detach();
+      reject(new CnctError('The upload was cancelled.', CnctErrorCode.cancelled));
+    });
+    request.signal?.addEventListener('abort', onAbort, { once: true });
     const form = new FormData();
     form.append('file', request.file, request.filename);
     request.onProgress?.(0);
@@ -365,6 +372,9 @@ export function fetchUploader(
   fetch: (url: string, init?: RequestInit) => Promise<Response>,
 ): CnctUploader {
   return async (request) => {
+    if (request.signal?.aborted) {
+      throw new CnctError('The upload was cancelled.', CnctErrorCode.cancelled);
+    }
     const boundary = `----cnct${Math.random().toString(16).slice(2)}${Date.now().toString(16)}`;
     const encoder = new TextEncoder();
     const head = encoder.encode(
