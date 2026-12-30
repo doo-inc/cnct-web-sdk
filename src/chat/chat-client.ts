@@ -271,11 +271,10 @@ export class CnctChatClient {
 
   /** Pick up where a reload left off. Resolves to null when there is no session to pick up. */
   async resume(): Promise<CnctChatSession | null> {
+    // First, because the read may go over a connection that died with the socket, and wait on it.
+    this.doubtTheLine();
     const data = await this.readBack();
-    if (data && !this.hasEnded) {
-      this.doubtTheLine();
-      this.connect();
-    }
+    if (data && !this.hasEnded) this.connect();
     return data;
   }
 

@@ -216,6 +216,17 @@ describe('a line that has gone quiet', () => {
     expect(chat.state.messages.at(-1)).toMatchObject({ body: 'Back again' });
   });
 
+  it('is replaced by resume() even where reading the session back fails', async () => {
+    const { chat } = await started();
+    lines[0]!.cut = true;
+    vi.setSystemTime(Date.now() + 5 * 60_000);
+    cnct.stub('GET /api/chat/public/session', { status: 503, body: { error: 'No.' } });
+    await expect(chat.resume()).rejects.toThrow();
+    await pass(1_000);
+    expect(lines).toHaveLength(2);
+    expect(chat.state.status).toBe('live');
+  });
+
   it('is asked about by resume() when it was heard from a moment ago', async () => {
     const { chat } = await started();
     await chat.resume();
