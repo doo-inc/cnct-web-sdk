@@ -7,6 +7,7 @@ import {
   CnctChatClient,
   attachmentMimeType,
   attachmentProblem,
+  fetchUploader,
   memoryTokenStore,
   prepareAttachment,
   xhrUploader,
@@ -463,6 +464,158 @@ describe('the browser upload path', () => {
     });
     expect(used).toBe(true);
     chat.disconnect();
+  });
+
+  it('rejects with cancelled rather than hanging when the signal is already aborted', async () => {
+    let opened = false;
+    let sent = false;
+    class SpecXhr {
+      upload = { addEventListener() {} };
+      private listeners: Record<string, () => void> = {};
+      open() {
+        opened = true;
+      }
+      setRequestHeader() {}
+      addEventListener(type: string, listener: () => void) {
+        this.listeners[type] = listener;
+      }
+      // Per the XHR spec, abort() before send() does not fire the 'abort' event.
+      abort() {
+        if (sent) this.listeners.abort?.();
+      }
+      send() {
+        sent = true;
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', SpecXhr);
+
+    const controller = new AbortController();
+    controller.abort();
+    const progress: number[] = [];
+
+    const outcome = await Promise.race([
+      xhrUploader({
+        url: 'https://cnct.example.com/api/chat/public/attachments',
+        headers: { 'x-chat-token': 'tok' },
+        file: new Blob(['hello'], { type: 'image/png' }),
+        filename: 'photo.png',
+        signal: controller.signal,
+        onProgress: (f) => progress.push(f),
+      }).then(
+        () => 'resolved',
+        (error: unknown) => error,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('hung'), 200)),
+    ]);
+
+    expect(outcome).toMatchObject({ code: 'cancelled' });
+    expect(opened).toBe(false);
+    expect(sent).toBe(false);
+    expect(progress).toEqual([]);
+  });
+
+  it('rejects chat.upload() cleanly if cancelled while preparing a photo in a browser', async () => {
+    let sent = false;
+    class SpecXhr {
+      upload = { addEventListener() {} };
+      private listeners: Record<string, () => void> = {};
+      open() {}
+      setRequestHeader() {}
+      addEventListener(type: string, listener: () => void) {
+        this.listeners[type] = listener;
+      }
+      abort() {
+        if (sent) this.listeners.abort?.();
+      }
+      send() {
+        sent = true;
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', SpecXhr);
+
+    let finishTranscode!: () => void;
+    const transcoder: CnctImageTranscoder = () =>
+      new Promise((resolve) => {
+        finishTranscode = () => resolve(new Blob([new Uint8Array(10)], { type: 'image/jpeg' }));
+      });
+    const chat = clientFor(cnct, { imageTranscoder: transcoder });
+    await chat.start({ displayName: 'Layla' });
+
+    const controller = new AbortController();
+    const uploading = chat.upload(file(50, 'IMG_0042.HEIC', 'image/heic'), {
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    finishTranscode();
+
+    const outcome = await Promise.race([
+      uploading.then(
+        () => 'resolved',
+        (error: unknown) => error,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('hung'), 200)),
+    ]);
+
+    expect(outcome).toMatchObject({ code: 'cancelled' });
+    expect(sent).toBe(false);
+    chat.disconnect();
+  });
+
+  it('detaches its abort listener from the signal once the upload settles', async () => {
+    let aborts = 0;
+    class Stand {
+      upload = { addEventListener() {} };
+      private listeners: Record<string, () => void> = {};
+      open() {}
+      setRequestHeader() {}
+      addEventListener(type: string, listener: () => void) {
+        this.listeners[type] = listener;
+      }
+      abort() {
+        aborts += 1;
+      }
+      send() {
+        this.status = 201;
+        this.responseText = JSON.stringify({ attachment: { id: 'att_done' } });
+        this.listeners.load?.();
+      }
+      status = 0;
+      responseText = '';
+    }
+    vi.stubGlobal('XMLHttpRequest', Stand);
+
+    const controller = new AbortController();
+    await xhrUploader({
+      url: 'https://cnct.example.com/api/chat/public/attachments',
+      headers: { 'x-chat-token': 'tok' },
+      file: new Blob(['ok'], { type: 'text/plain' }),
+      filename: 'ok.txt',
+      signal: controller.signal,
+    });
+    controller.abort();
+    expect(aborts).toBe(0);
+  });
+
+  it('fetchUploader rejects immediately when the signal is already aborted without calling fetch', async () => {
+    const spy = vi.fn();
+    const uploader = fetchUploader(spy as unknown as typeof fetch);
+    const controller = new AbortController();
+    controller.abort();
+    const progress: number[] = [];
+
+    await expect(
+      uploader({
+        url: 'https://cnct.example.com/api/chat/public/attachments',
+        headers: { 'x-chat-token': 'tok' },
+        file: new Blob(['hello'], { type: 'text/plain' }),
+        filename: 'a.txt',
+        signal: controller.signal,
+        onProgress: (f) => progress.push(f),
+      }),
+    ).rejects.toMatchObject({ code: 'cancelled' });
+    expect(spy).not.toHaveBeenCalled();
+    expect(progress).toEqual([]);
   });
 });
 
