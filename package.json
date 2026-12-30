@@ -1,6 +1,6 @@
 {
   "name": "cnct-web-sdk",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "The official CNCT SDK for browsers and Node — live chat (headless, or a ready-made brandable chat UI in English and Arabic), bookings and tickets against a CNCT workspace, using the credentials CNCT issues you.",
   "type": "module",
   "license": "BSD-3-Clause",

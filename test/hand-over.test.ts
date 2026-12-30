@@ -266,7 +266,10 @@ describe('saying who is speaking', () => {
   ])('marks the assistant’s lines over %s, and only those', async (_, socket) => {
     const chat = await started({ socket });
     const seen: unknown[] = [];
-    cnct.sockets[0]?.on('message', (data) => seen.push(JSON.parse(String(data))));
+    cnct.sockets[0]?.on('message', (data) => {
+      const frame = JSON.parse(String(data));
+      if (frame.type === 'send') seen.push(frame);
+    });
 
     const sending = chat.send('Your bill is due on Sunday.', { from: 'assistant' });
     expect(chat.state.messages.at(-1)).toMatchObject({ from: 'assistant', pending: true });
